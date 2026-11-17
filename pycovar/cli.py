@@ -37,10 +37,10 @@ def build_parser():
                    help="How the shared dimension enters: auto follows the "
                         "header (real or complex); split is experimental and "
                         "needs a complex dimension. (default: %(default)s)")
-    p.add_argument("--lambda-factor", type=float, default=1.0,
-                   help="Matrix power: 1.0 is plain covariance, 0.5 the matrix "
-                        "square root. (default: %(default)s)")
-    p.add_argument("--derivative", action="store_true",
+    p.add_argument("--lambda-factor", type=float, default=0.5,
+                   help="Matrix power: 0.5 is the matrix square root and 1.0 is"
+                        "plain covariance. (default: %(default)s)")
+    p.add_argument("--derivative", action="store_true", default=True,
                    help="First difference along the shared dimension before the SVD.")
     p.add_argument("--downsample", type=int, nargs="+", default=[1], metavar="N",
                    help="Keep every N-th point of the output axes. Give one "
