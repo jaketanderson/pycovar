@@ -31,7 +31,7 @@ class AxisInfo:
 
 @dataclass(frozen=True)
 class Issue:
-    severity: str   # "fatal" cannot proceed; "warn" ask the user
+    severity: str   # "fatal", "warn", "ask" or "note"; see check_pair
     message: str
 
 
@@ -108,15 +108,135 @@ def nucleus(label):
     return m.group(0) if m else label
 
 
-def _ppm_window(ax):
-    return ax.orig / ax.obs, (ax.orig + ax.sw) / ax.obs
+def hz_per_point(ax):
+    """Spectral width per point, as showhdr -verb reports it (Hz/POINT)."""
+    return ax.sw / ax.size
 
 
-def check_pair(axes_a, perm_a, axes_b, perm_b):
+def point_ppm(ax, i):
+    """ppm of point i (0-based, stored order; point 0 is the highest ppm).
+
+    NMRPipe puts the last point at ORIG and the first at ORIG + SW - SW/N
+    (checked against PPM FIRST / PPM LAST of showhdr -verb).
+    """
+    return (ax.orig + hz_per_point(ax) * (ax.size - 1 - np.asarray(i))) / ax.obs
+
+
+@dataclass(frozen=True)
+class Alignment:
+    """Which points of the two shared dimensions are covaried together."""
+    slice_a: slice
+    slice_b: slice
+    n: int               # points kept (the same in A and B)
+    drift: float         # slip of B's grid against A's across the overlap, in points
+    misalignment: float  # worst ppm difference of paired points, in A's points
+
+
+def _pairing(sa, sb):
+    """Pair the points of shared axes sa and sb by frequency.
+
+    Returns (offset, j0, n, drift, misalignment, fraction): B point j is
+    paired with A point j + offset for j in [j0, j0 + n). drift is how far
+    B's grid slips against A's from one end of the overlap to the other, in
+    A's points (n x the Hz/point difference, when OBS is the same);
+    misalignment is the worst ppm difference of a pair, in A's points;
+    fraction is how far the grids are from coinciding at the middle of the
+    overlap (0 to 0.5 points).
+    """
+    step = hz_per_point(sa) / sa.obs  # ppm per point of A
+
+    def d(j):  # where B point j falls on A's point axis, minus j
+        return float(point_ppm(sa, 0) - point_ppm(sb, j)) / step - j
+
+    def overlap(offset):
+        j0 = max(0, -offset)
+        return j0, min(sb.size, sa.size - offset) - j0
+
+    offset = int(np.round(d(0)))
+    for _ in range(2):  # centre the integer offset on the overlap
+        j0, n = overlap(offset)
+        if n <= 0:
+            return offset, j0, 0, np.inf, np.inf, 0.0
+        offset = int(np.round((d(j0) + d(j0 + n - 1)) / 2))
+    j0, n = overlap(offset)
+    if n <= 0:
+        return offset, j0, 0, np.inf, np.inf, 0.0
+    ends = (d(j0) - offset, d(j0 + n - 1) - offset)
+    return (offset, j0, n, abs(ends[1] - ends[0]), max(abs(e) for e in ends),
+            abs(sum(ends) / 2))
+
+
+def shared_alignment(sa, sb, max_drift=0.5):
+    """Alignment of shared axes sa and sb (AxisInfo), or None if their ppm
+    windows do not overlap or B's grid slips against A's by more than
+    max_drift points across the overlap (from a Hz/point difference).
+    """
+    # Covarying only the overlap of two shared dimensions with (nearly) the
+    # same Hz/point was Jake Anderson's idea; this code was written by Claude.
+    offset, j0, n, drift, mis, _ = _pairing(sa, sb)
+    if n <= 0 or drift > max_drift:
+        return None
+    return Alignment(slice(j0 + offset, j0 + offset + n), slice(j0, j0 + n), n,
+                     drift, mis)
+
+
+def _check_shared(sa, sb, max_drift):
+    """Issues about how the shared dimensions sa and sb line up."""
+    issues = []
+    hz_a, hz_b = hz_per_point(sa), hz_per_point(sb)
+    offset, j0, n, drift, mis, frac = _pairing(sa, sb)
+    # rtol well above the rounding of float32 header values
+    if not np.isclose(hz_a, hz_b, rtol=1e-5, atol=0):
+        slip = (f"; the grids slip {drift:.2f} points against each other across "
+                "the overlap" if n > 0 else "")
+        issues.append(Issue("ask", f"Shared dimension Hz/point differs: A "
+                            f"{hz_a:.4f} Hz/pt ({sa.sw:.2f} Hz / {sa.size}), B "
+                            f"{hz_b:.4f} Hz/pt ({sb.sw:.2f} Hz / {sb.size}){slip}"))
+    if not np.isclose(sa.obs, sb.obs, rtol=1e-4):
+        issues.append(Issue("ask", f"Shared dimension OBS differs: A {sa.obs:g} "
+                            f"MHz, B {sb.obs:g} MHz"))
+    if n <= 0 or drift > max_drift:
+        hi_a, lo_a = point_ppm(sa, 0), point_ppm(sa, sa.size - 1)
+        hi_b, lo_b = point_ppm(sb, 0), point_ppm(sb, sb.size - 1)
+        if hi_a < lo_b or hi_b < lo_a:
+            why = (f"their ppm windows do not overlap (A {hi_a:.3f} to {lo_a:.3f}, "
+                   f"B {hi_b:.3f} to {lo_b:.3f})")
+        elif n <= 0:
+            why = "no shift of whole points pairs them up"
+        else:
+            why = (f"the grids slip {drift:.2f} points against each other across "
+                   f"the overlap (more than max_drift = {max_drift:g})")
+        if sa.size != sb.size:
+            issues.append(Issue("fatal", f"Shared dimensions differ in size (A "
+                                f"{sa.size} points, B {sb.size}) and cannot be "
+                                f"lined up: {why}. pycovar does not interpolate"))
+        else:
+            issues.append(Issue("ask", f"Shared dimensions cannot be lined up by "
+                                f"frequency: {why}. Point i of A will be "
+                                "covaried with point i of B"))
+    else:
+        a0 = j0 + offset
+        if not n == sa.size == sb.size:
+            issues.append(Issue("note", "Only the overlap of the shared dimensions "
+                                f"is covaried: {point_ppm(sa, a0):.3f} to "
+                                f"{point_ppm(sa, a0 + n - 1):.3f} ppm, {n} points "
+                                f"(A points {a0}-{a0 + n - 1} of {sa.size}, B "
+                                f"points {j0}-{j0 + n - 1} of {sb.size})"))
+        if frac > 0.05:
+            issues.append(Issue("note", f"Shared dimension grids are offset by "
+                                f"{frac:.2f} points; each point is paired with "
+                                "the nearest one"))
+    return issues
+
+
+def check_pair(axes_a, perm_a, axes_b, perm_b, max_drift=0.5):
     """Everything that makes a pairing look wrong, as a list of Issues.
 
     axes_* are describe_axes() results (array order as read); perm_* say how
-    each will be permuted so the shared axis is last.
+    each will be permuted so the shared axis is last. Severities: "fatal"
+    cannot proceed; "warn" the axes may be wrong (ask which to use); "ask"
+    the shared dimensions may not pair up (ask before continuing); "note"
+    worth logging only. max_drift: see shared_alignment.
     """
     issues = []
     for name, axes, perm in (("A", axes_a, perm_a), ("B", axes_b, perm_b)):
@@ -136,26 +256,13 @@ def check_pair(axes_a, perm_a, axes_b, perm_b):
                                 "largest axis"))
 
     sa, sb = axes_a[perm_a[2]], axes_b[perm_b[2]]
-    if sa.size != sb.size:
-        issues.append(Issue("fatal", f"Shared dimensions differ in size: A has "
-                            f"{sa.size} points ({sa.label}), B has {sb.size} ({sb.label})"))
     if sa.complex != sb.complex:
         issues.append(Issue("fatal", "Shared dimension is complex in one spectrum "
                             "and real in the other"))
     if nucleus(sa.label) != nucleus(sb.label):
         issues.append(Issue("warn", f"Shared dimension nuclei differ: {sa.label} "
                             f"vs {sb.label}"))
-    if not np.isclose(sa.obs, sb.obs, rtol=1e-4) or not np.isclose(sa.sw, sb.sw, rtol=1e-4):
-        issues.append(Issue("warn", f"Shared dimension OBS/SW differ: "
-                            f"A {sa.obs:g} MHz / {sa.sw:g} Hz, "
-                            f"B {sb.obs:g} MHz / {sb.sw:g} Hz"))
-    else:
-        (lo_a, hi_a), (lo_b, hi_b) = _ppm_window(sa), _ppm_window(sb)
-        step = (hi_a - lo_a) / max(sa.size, 1)
-        if abs(lo_a - lo_b) > step or abs(hi_a - hi_b) > step:
-            issues.append(Issue("warn", "Shared dimension covers different ppm "
-                                f"windows: A {lo_a:.3f} to {hi_a:.3f}, "
-                                f"B {lo_b:.3f} to {hi_b:.3f}"))
+    issues.extend(_check_shared(sa, sb, max_drift))
     return issues
 
 

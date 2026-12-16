@@ -38,7 +38,8 @@ Put the options after the spectra. Main options: `--mode {auto,real,complex,spli
 `--lambda-factor` (0.5 = matrix square root, 1.0 = plain covariance),
 `--derivative` (first difference along the shared dimension before the SVD),
 `--downsample N` or `N N N N` (keep every n-th point per 4D axis), `--labels`,
-`--axes-a/--axes-b`, `--no-prompt`, `--overwrite`, `--log/--no-log`. A `%` pair
+`--axes-a/--axes-b`, `--max-drift PTS` and `--accept-mismatch` (see Shared
+dimension below), `--no-prompt`, `--overwrite`, `--log/--no-log`. A `%` pair
 in the output name writes 2D planes instead of one file.
 
 In MATLAB, run `verification/covariance_4D_rev2fix` (it uses `waitbar`, so it
@@ -80,11 +81,22 @@ with `HCcH_real.pipe` (150 1Hy x 160 13C x 2048 1H, real) and `HCcH_complex.pipe
   block FDF2 (NMRPipe convention, whatever the storage order). Array axis `a`
   is described by block `FDF{FDDIMORDER[2-a]}`; the example files store 1H as
   the slowest axis, so they are permuted with `(2,1,0)`. If something looks
-  wrong (shared axis not FDF2 or not the largest, nuclei or ppm windows that
-  differ between A and B) the CLI shows the axes and asks; without a terminal
-  or with `--no-prompt` it fails and prints the `--axes-a/--axes-b` to use.
-  A size mismatch of the shared dimension is always an error (no
-  interpolation or truncation).
+  wrong (shared axis not FDF2 or not the largest, nuclei that differ between
+  A and B) the CLI shows the axes and asks; without a terminal or with
+  `--no-prompt` it fails and prints the `--axes-a/--axes-b` to use.
+- **Shared dimension.** The shared dimensions of A and B are lined up by ppm
+  (point i is at `ORIG + SW*(N-1-i)/N` Hz, as in `showhdr -verb`), and only
+  the range they have in common is covaried, so they may differ in size or
+  window. This is allowed if the two grids slip by at most `--max-drift`
+  points (default 0.5) against each other across the overlap, i.e. points
+  in overlap x |Hz/point difference| <= 0.5 x Hz/point. A Hz/point
+  (`showhdr -verb` "Hz/POINT" = SW/size) or OBS difference asks before going
+  on (y/N); without a terminal it fails unless `--accept-mismatch` is given.
+  Sizes that differ and cannot be lined up are an error; there is no
+  interpolation. Matching windows are left untouched (bit-identical to
+  before). Library: `load_pair` does this; `align_shared` does it for
+  spectra from `read_spectrum`. Covarying the overlap was Jake's idea
+  (2026-12-16).
 - **Downsampling** is decimation, applied only to the output: the SVD uses the
   full-resolution data and only the kept 4D points are computed. The
   overflow rescale is computed from the full-resolution factors, so a

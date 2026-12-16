@@ -120,7 +120,9 @@ def covariance_4D(spec_a, spec_b=None, *, lambda_factor=1.0, derivative=False,
     I, J, K = spec_a.shape
     L, M, K2 = spec_b.shape
     if K != K2:
-        raise ShapeMismatchError(f"Shared dimension sizes differ: {K} and {K2}")
+        raise ShapeMismatchError(f"Shared dimension sizes differ: {K} and {K2}; "
+                                 "line them up with pycovar.align_shared (or "
+                                 "read them with load_pair, which does)")
     if spec_a.is_complex != spec_b.is_complex:
         raise ShapeMismatchError("Shared dimension is complex in only one spectrum")
     if mode == "auto":

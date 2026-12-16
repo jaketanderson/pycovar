@@ -17,20 +17,22 @@ from pycovar.axes import AxisError, ShapeMismatchError
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _axis(n, cplx, label, obs, sw=1000.0):
-    return {"size": n, "complex": cplx, "sw": sw, "obs": obs, "car": 100.0,
+def _axis(n, cplx, label, obs, sw=1000.0, car=100.0):
+    return {"size": n, "complex": cplx, "sw": sw, "obs": obs, "car": car,
             "label": label, "time": False, "freq": True, "encoding": "states"}
 
 
 def make_pipe(path, data, labels=("1Hy", "13C", "1H"), shared_complex=False,
-              obs=(600.0, 150.0, 600.0), sws=(1000.0, 1000.0, 1000.0)):
+              obs=(600.0, 150.0, 600.0), sws=(1000.0, 1000.0, 1000.0),
+              shared_car=100.0):
     """Write a 3D stream in standard order. data is indexed (F3, F1, F2) with
-    F2 (fastest, last) the direct dimension; complex64 if shared_complex."""
+    F2 (fastest, last) the direct dimension; complex64 if shared_complex.
+    shared_car is F2's carrier in Hz (nmrglue: ORIG = car - SW*(N-N//2-1)/N)."""
     n3, n1, n2 = data.shape
     udic = {"ndim": 3,
             0: _axis(n3, False, labels[0], obs[0], sws[0]),
             1: _axis(n1, False, labels[1], obs[1], sws[1]),
-            2: _axis(n2, shared_complex, labels[2], obs[2], sws[2])}
+            2: _axis(n2, shared_complex, labels[2], obs[2], sws[2], shared_car)}
     dic = ng.pipe.create_dic(udic)
     dic["FDPIPEFLAG"] = 1.0
     dic["FDFILECOUNT"] = 1.0
@@ -106,6 +108,112 @@ def test_shared_size_mismatch_is_an_error(tmp_path):
         pycovar.load_pair(pa, pb)
 
 
+def _expect(a, b):
+    return np.maximum(np.einsum("ijk,lmk->ijlm", a.astype(float), b.astype(float)), 0)
+
+
+def test_point_ppm_matches_showhdr_convention(tmp_path):
+    # 16 points of 100 Hz with ORIG -600 Hz: first point 900 Hz, last -600 Hz
+    p = make_pipe(tmp_path / "a.pipe", rand((3, 2, 16), 20), sws=(1e3, 1e3, 1600.0))
+    k = pycovar.read_spectrum(p).axes[2]
+    assert k.orig == -600.0 and pycovar.hz_per_point(k) == 100.0
+    assert np.allclose(pycovar.axes.point_ppm(k, [0, 15]), [900 / 600, -600 / 600])
+
+
+def test_overlap_of_different_sizes(tmp_path, caplog):
+    # A: 16 points at 900..-600 Hz; B: 10 points at 600..-300 Hz, the same
+    # 100 Hz/point. B point 0 is A point 3.
+    pa = make_pipe(tmp_path / "a.pipe", rand((5, 4, 16), 21), sws=(1e3, 1e3, 1600.0))
+    pb = make_pipe(tmp_path / "b.pipe", rand((3, 2, 10), 22), sws=(1e3, 1e3, 1000.0))
+    with caplog.at_level(logging.WARNING, logger="pycovar"):
+        sa, sb = pycovar.load_pair(pa, pb)  # no callback needed: nothing to ask
+    assert "Only the overlap" in caplog.text
+    assert sa.shared_range == (3, 13) and sb.shared_range == (0, 10)
+    assert sa.axes[2].size == 10 and sa.axes[2].orig == sb.axes[2].orig
+    assert sa.axes[2].sw == sb.axes[2].sw
+    full_a = pycovar.read_spectrum(pa).data
+    res = pycovar.covariance_4D(sa, sb, derivative=False)
+    expect = _expect(full_a[..., 3:13], pycovar.read_spectrum(pb).data)
+    assert np.allclose(res.spec, expect, rtol=1e-4, atol=1e-4 * expect.max())
+
+
+def test_overlap_of_shifted_windows(tmp_path):
+    # Same size and Hz/point, B's carrier 200 Hz (2 points) higher
+    pa = make_pipe(tmp_path / "a.pipe", rand((5, 4, 10), 23))
+    pb = make_pipe(tmp_path / "b.pipe", rand((3, 2, 10), 24), shared_car=300.0)
+    sa, sb = pycovar.load_pair(pa, pb)
+    assert sa.shared_range == (0, 8) and sb.shared_range == (2, 10)
+    res = pycovar.covariance_4D(sa, sb, derivative=False)
+    expect = _expect(pycovar.read_spectrum(pa).data[..., 0:8],
+                     pycovar.read_spectrum(pb).data[..., 2:10])
+    assert np.allclose(res.spec, expect, rtol=1e-4, atol=1e-4 * expect.max())
+
+
+def test_matching_windows_are_not_touched(tmp_path):
+    p = make_pipe(tmp_path / "a.pipe", rand((5, 4, 10), 25))
+    q = make_pipe(tmp_path / "b.pipe", rand((5, 4, 10), 25))  # identical copy
+    whole = pycovar.read_spectrum(p)
+    sa, sb = pycovar.load_pair(p)
+    assert sa.shared_range == (0, 10) and np.array_equal(sa.data, whole.data)
+    sa, sb = pycovar.load_pair(p, q)
+    assert sa.shared_range == sb.shared_range == (0, 10)
+    assert np.array_equal(pycovar.covariance_4D(sa, sb).data,
+                          pycovar.covariance_4D(whole).data)
+
+
+def test_hz_per_point_mismatch_asks(tmp_path):
+    # 1% wider SW in B: the 16 points drift 0.15 point out of step
+    pa = make_pipe(tmp_path / "a.pipe", rand((5, 4, 16), 26), sws=(1e3, 1e3, 1600.0))
+    pb = make_pipe(tmp_path / "b.pipe", rand((3, 2, 16), 27), sws=(1e3, 1e3, 1616.0))
+    with pytest.raises(AxisError, match="accept_mismatch"):
+        pycovar.load_pair(pa, pb)
+    seen = {}
+
+    def yes(issues):
+        seen["issues"] = issues
+        return True
+
+    sa, sb = pycovar.load_pair(pa, pb, confirm_mismatch=yes)
+    assert any("Hz/point differs" in i.message for i in seen["issues"])
+    assert sa.shape[2] == sb.shape[2]
+    with pytest.raises(AxisError, match="Stopped"):
+        pycovar.load_pair(pa, pb, confirm_mismatch=lambda issues: False)
+    pycovar.load_pair(pa, pb, accept_mismatch=True)
+
+
+@pytest.mark.parametrize("sw_b", [1100.0, 1200.0])
+def test_hz_per_point_too_different_is_fatal(tmp_path, sw_b):
+    # 10% (20%) Hz/point difference over 10 points: the grids slip 0.9 (1.8)
+    # points across the overlap, more than the default max_drift of 0.5
+    pa = make_pipe(tmp_path / "a.pipe", rand((5, 4, 16), 28), sws=(1e3, 1e3, 1600.0))
+    pb = make_pipe(tmp_path / "b.pipe", rand((3, 2, 10), 29), sws=(1e3, 1e3, sw_b))
+    with pytest.raises(AxisError, match="differ in size"):
+        pycovar.load_pair(pa, pb, accept_mismatch=True)
+    sa, sb = pycovar.load_pair(pa, pb, accept_mismatch=True, max_drift=2)
+    assert sa.shape[2] == sb.shape[2]
+
+
+def test_prompt_for_mismatch(monkeypatch):
+    from pycovar.cli import prompt_for_mismatch
+    issue = pycovar.Issue("ask", "Shared dimension Hz/point differs")
+    for answer, expect in (("y", True), ("Yes", True), ("", False), ("n", False)):
+        monkeypatch.setattr("builtins.input", lambda *_: answer)
+        assert prompt_for_mismatch([issue]) is expect
+
+
+def test_cli_mismatch_needs_flag_without_tty(tmp_path):
+    pa = make_pipe(tmp_path / "a.pipe", rand((5, 4, 16), 30), sws=(1e3, 1e3, 1600.0))
+    pb = make_pipe(tmp_path / "b.pipe", rand((3, 2, 16), 31), sws=(1e3, 1e3, 1616.0))
+    cmd = [sys.executable, "-m", "pycovar", pa, pb, "-o", str(tmp_path / "o.pipe"),
+           "--no-log"]
+    r = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True)
+    assert r.returncode == 1 and "--accept-mismatch" in r.stdout + r.stderr
+    subprocess.run(cmd + ["--accept-mismatch"], check=True, cwd=ROOT,
+                   stdin=subprocess.DEVNULL, capture_output=True)
+    assert (tmp_path / "o.pipe").exists()
+
+
 def test_wrong_looking_axes_raise_without_callback_and_use_callback(tmp_path):
     pa = make_pipe(tmp_path / "a.pipe", rand((6, 4, 8), 6))
     pb = make_pipe(tmp_path / "b.pipe", rand((6, 4, 8), 7), labels=("1Hy", "13C", "15N"),
@@ -118,10 +226,11 @@ def test_wrong_looking_axes_raise_without_callback_and_use_callback(tmp_path):
         seen["issues"] = issues
         return perms  # user accepts what was proposed
 
-    sa, sb = pycovar.load_pair(pa, pb, confirm_axes=confirm)
+    # (accept_mismatch: OBS differs too, which is asked about separately)
+    sa, sb = pycovar.load_pair(pa, pb, confirm_axes=confirm, accept_mismatch=True)
     assert any("nuclei" in i.message for i in seen["issues"])
     # Explicit axes are not second-guessed
-    pycovar.load_pair(pa, pb, axes_a=(1, 0, 2), axes_b=(1, 0, 2))
+    pycovar.load_pair(pa, pb, axes_a=(1, 0, 2), axes_b=(1, 0, 2), accept_mismatch=True)
 
 
 def test_complex_shared_axis_stored_fastest(tmp_path):

@@ -54,6 +54,14 @@ def build_parser():
                    help="Array-axis permutation for spectrum A (shared axis "
                         "last), e.g. 2,1,0. Skips the automatic check.")
     p.add_argument("--axes-b", metavar="P0,P1,P2", help="Same for spectrum B.")
+    p.add_argument("--max-drift", type=float, default=0.5, metavar="PTS",
+                   help="The shared dimensions are lined up by ppm and only "
+                        "their overlap is covaried, if their grids slip by at "
+                        "most PTS points against each other across it (from a "
+                        "Hz/point difference). (default: %(default)s)")
+    p.add_argument("--accept-mismatch", action="store_true",
+                   help="Continue without asking when the shared dimensions "
+                        "differ in Hz/point or OBS.")
     p.add_argument("--log", default=None,
                    help="Log file (default: next to the output, <output>.log).")
     p.add_argument("--no-log", action="store_true", help="Do not write a log file.")
@@ -106,6 +114,15 @@ def prompt_for_axes(descs, perms, issues):
     return perms
 
 
+def prompt_for_mismatch(issues):
+    """Show why the shared dimensions may not pair up and ask whether to go on.
+    Used as load_pair's confirm_mismatch."""
+    print("\nThe shared dimensions may not pair up:")
+    for issue in issues:
+        print(f"  - {issue.message}")
+    return input("Continue anyway? [y/N] ").strip().lower() in ("y", "yes")
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -145,8 +162,10 @@ def main(argv=None):
         spec_a, spec_b = load_pair(
             args.spectra[0], args.spectra[1] if len(args.spectra) == 2 else None,
             axes_a=axes_a, axes_b=axes_b,
-            # load_pair expects a callback (or None), not a bool
-            confirm_axes=prompt_for_axes if is_interactive else None)
+            # load_pair expects callbacks (or None), not bools
+            confirm_axes=prompt_for_axes if is_interactive else None,
+            max_drift=args.max_drift, accept_mismatch=args.accept_mismatch,
+            confirm_mismatch=prompt_for_mismatch if is_interactive else None)
         result = covariance_4D(spec_a, spec_b, lambda_factor=args.lambda_factor,
                                derivative=args.derivative, mode=args.mode,
                                downsample=args.downsample, labels=args.labels,
