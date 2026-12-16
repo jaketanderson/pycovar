@@ -8,14 +8,16 @@ spectra that share one dimension.
 
 Importing this package does no I/O and configures no logging.
 """
-from .axes import (AxisError, AxisInfo, Issue, ShapeMismatchError, check_pair,
-                   describe_axes, propose_axes)
+from .axes import (Alignment, AxisError, AxisInfo, Issue, ShapeMismatchError,
+                   check_pair, describe_axes, hz_per_point, propose_axes,
+                   shared_alignment)
 from .core import Covariance4D, covariance_4D, default_labels, write_4D
-from .io import Spectrum, load_pair, read_spectrum
+from .io import Spectrum, align_shared, load_pair, read_spectrum
 
 __version__ = "0.1.0"
 
-__all__ = ["AxisError", "AxisInfo", "Covariance4D", "Issue", "ShapeMismatchError",
-           "Spectrum", "check_pair", "covariance_4D", "default_labels",
-           "describe_axes", "load_pair", "propose_axes", "read_spectrum",
+__all__ = ["Alignment", "AxisError", "AxisInfo", "Covariance4D", "Issue",
+           "ShapeMismatchError", "Spectrum", "align_shared", "check_pair",
+           "covariance_4D", "default_labels", "describe_axes", "hz_per_point",
+           "load_pair", "propose_axes", "read_spectrum", "shared_alignment",
            "write_4D"]
