@@ -41,7 +41,8 @@ def build_parser():
                    help="Matrix power: 0.5 is the matrix square root and 1.0 is"
                         "plain covariance. (default: %(default)s)")
     p.add_argument("--derivative", action="store_true", default=True,
-                   help="First difference along the shared dimension before the SVD.")
+                   help="First difference along the shared dimension before."
+                        "the SVD. (default: %(default)s)")
     p.add_argument("--downsample", type=int, nargs="+", default=[1], metavar="N",
                    help="Keep every N-th point of the output axes. Give one "
                         "value for all four axes or four (I J L M). The "
